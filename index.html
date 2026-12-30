@@ -37,6 +37,7 @@ input{flex:1;min-width:0}button{cursor:pointer}
     <button id="stop" hidden>Stop</button>
     <button id="keep" hidden>Save place</button>
     <button id="saved">Saved</button>
+    <button id="key">TomTom key</button>
   </div>
 </div>
 <script>
@@ -132,6 +133,45 @@ for (const [label, filter] of [["Food", '"amenity"~"restaurant|cafe|fast_food"']
   $("cats").append(b);
 }
 
+const tomtomKey = () => { try { return localStorage.getItem("tomtomKey") || ""; } catch { return ""; } };
+let key = tomtomKey(), traffic = null;
+async function getRoute(start, end) {
+  if (key) {
+    try {
+      const data = await json(`https://api.tomtom.com/routing/1/calculateRoute/${start.lat},${start.lng}:${end.lat},${end.lng}/json?key=${encodeURIComponent(key)}&traffic=true&travelMode=car&instructionsType=text&language=en-GB`);
+      const r = data.routes[0];
+      return { live: true, duration: r.summary.travelTimeInSeconds, distance: r.summary.lengthInMeters,
+        points: r.legs.flatMap((leg) => leg.points.map((q) => L.latLng(q.latitude, q.longitude))),
+        turns: (r.guidance?.instructions || []).slice(1).map((i) => ({ p: L.latLng(i.point.latitude, i.point.longitude), text: i.message })) };
+    } catch { say("TomTom routing failed. Using the free route without traffic."); }
+  }
+  const data = await json(`https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${end.lng},${end.lat}?overview=full&geometries=geojson&steps=true`);
+  const r = data.routes[0];
+  return { live: false, duration: r.duration, distance: r.distance,
+    points: r.geometry.coordinates.map(([x, y]) => L.latLng(y, x)),
+    turns: r.legs[0].steps.slice(1).map((s) => {
+      const m = s.maneuver;
+      const what = m.type === "arrive" ? "arrive at your destination" : m.type.includes("roundabout") || m.type === "rotary" ? "take the roundabout" : m.modifier === "uturn" ? "make a U-turn" : m.modifier === "straight" ? "continue straight" : "turn " + (m.modifier || "ahead");
+      return { p: L.latLng(m.location[1], m.location[0]), text: what + (s.name ? " on " + s.name : "") };
+    }) };
+}
+function showTraffic() {
+  traffic?.remove(); traffic = null;
+  if (!key) return;
+  traffic = L.tileLayer("https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=" + encodeURIComponent(key) + "&t={t}", { t: () => Math.floor(Date.now() / 120000), opacity: 0.8, maxZoom: 19, attribution: "Traffic © TomTom" }).addTo(map);
+  traffic.once("tileerror", () => say("Traffic did not load. Check the key and its products."));
+}
+showTraffic();
+setInterval(() => { if (!document.hidden) traffic?.redraw(); }, 120000);
+$("key").onclick = () => {
+  const value = prompt("Paste your TomTom API key (leave empty to remove it)", "");
+  if (value === null) return;
+  key = value.trim();
+  try { localStorage.setItem("tomtomKey", key); } catch {}
+  showTraffic();
+  say(key ? "Key added. Traffic colours should appear." : "Key removed.");
+  if (dest && !navigating) plan();
+};
 const minutes = (s) => Math.max(1, Math.round(s / 60));
 const unit = (n) => n + (n === 1 ? " minute" : " minutes");
 async function plan() {
@@ -141,23 +181,17 @@ async function plan() {
   const id = ++routeId;
   lastRoute = Date.now();
   try {
-    const data = await json(`https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${dest.p.lng},${dest.p.lat}?overview=full&geometries=geojson&steps=true`);
+    const r = await getRoute(start, dest.p);
     if (id !== routeId) return;
-    const r = data.routes[0];
-    const points = r.geometry.coordinates.map(([x, y]) => L.latLng(y, x));
-    const along = [0];
+    const points = r.points, along = [0];
     for (let i = 1; i < points.length; i++) along.push(along[i - 1] + points[i - 1].distanceTo(points[i]));
     const nearest = (p) => points.reduce((best, q, i) => p.distanceTo(q) < p.distanceTo(points[best]) ? i : best, 0);
-    const steps = r.legs[0].steps.map((s) => {
-      const m = s.maneuver;
-      const what = m.type === "arrive" ? "arrive at your destination" : m.type.includes("roundabout") || m.type === "rotary" ? "take the roundabout" : m.modifier === "uturn" ? "make a U-turn" : m.modifier === "straight" ? "continue straight" : "turn " + (m.modifier || "ahead");
-      return { at: along[nearest(L.latLng(m.location[1], m.location[0]))], text: what + (s.name ? " on " + s.name : "") };
-    }).slice(1);
+    const steps = r.turns.map((t) => ({ at: along[nearest(t.p)], text: t.text }));
     route = { points, along, steps, duration: r.duration, length: along.at(-1) || 1 };
     spokenStep = -1;
     line?.remove();
     line = L.polyline(points, { color: "#1769e0", weight: 6 }).addTo(map);
-    if (!navigating) { map.fitBounds(line.getBounds(), { padding: [30, 30] }); say(`${(r.distance / 1000).toFixed(1)} km, about ${unit(minutes(r.duration))} by car.`); }
+    if (!navigating) { map.fitBounds(line.getBounds(), { padding: [30, 30] }); say(`${(r.distance / 1000).toFixed(1)} km, about ${unit(minutes(r.duration))} by car, ${r.live ? "with live traffic" : "without live traffic"}.`); }
     $("go").hidden = navigating;
   } catch (e) { say(e.message || "No route found."); }
 }
@@ -189,8 +223,12 @@ function follow(accuracy) {
     else say(`${far} m: ${step.text} · ${unit(minutes(remaining(done)))} left`);
   }
 }
-setInterval(() => {
-  if (navigating && route && me && Date.now() - lastSaid >= 7 * 60000) { lastSaid = Date.now(); speak(arrival(progress().done)); }
+setInterval(async () => {
+  if (navigating && route && me && Date.now() - lastSaid >= 7 * 60000) {
+    lastSaid = Date.now();
+    if (key) await plan();
+    if (navigating) speak(arrival(progress().done));
+  }
 }, 1000);
 async function keepAwake() {
   try { wake = await navigator.wakeLock?.request("screen"); } catch {}
