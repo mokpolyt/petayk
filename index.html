@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Peta DIY</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+html,body{margin:0;height:100%;font:15px system-ui,sans-serif}
+body{display:flex;flex-direction:column}
+#top,#bottom{padding:8px;background:#fff;color:#17212b}
+#map{flex:1;min-height:0}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0}
+input,button{font:inherit;padding:8px 10px;border:1px solid #c5ced6;border-radius:8px;background:#fff;color:#17212b}
+input{flex:1;min-width:0}button{cursor:pointer}
+.main{background:#1769e0;border-color:#1769e0;color:#fff;font-weight:700}
+#results{max-height:30vh;overflow:auto}
+#results button{display:block;width:100%;text-align:left;margin-top:4px}
+#status{margin:4px 0;font-weight:600}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="top">
+  <div class="row"><input id="q" placeholder="Search a place in DIY" aria-label="Search"><button id="search">Search</button></div>
+  <div class="row" id="cats"></div>
+  <div id="results"></div>
+</div>
+<div id="map"></div>
+<div id="bottom">
+  <p id="status" role="status">Search, or tap the map to pick a destination.</p>
+  <div class="row">
+    <button id="locate">My location</button>
+    <button id="from">Start from map center</button>
+    <button id="go" class="main" hidden>Start navigation</button>
+    <button id="stop" hidden>Stop</button>
+    <button id="keep" hidden>Save place</button>
+    <button id="saved">Saved</button>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const bounds = L.latLngBounds([-8.22, 110.00], [-7.54, 110.85]);
+const map = L.map("map", { maxBounds: bounds.pad(0.15), minZoom: 10 }).setView([-7.7956, 110.3695], 13);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap contributors" }).addTo(map);
+const found = L.layerGroup().addTo(map);
+let me = null, manual = null, dest = null, pin = null, dot = null, line = null, route = null;
+let navigating = false, watch = null, lastSaid = 0, offCount = 0, lastRoute = 0, spokenStep = -1, wake = null, routeId = 0;
+const say = (t) => { $("status").textContent = t; };
+function speak(t) {
+  say(t);
+  const u = new SpeechSynthesisUtterance(t);
+  u.lang = "en-US";
+  speechSynthesis.speak(u);
+}
+async function json(url, options) {
+  const res = await fetch(url, options);
+  if (!res.ok) throw new Error("The free map service is busy. Wait a moment and try again.");
+  return res.json();
+}
+function showMe(p, label) {
+  dot ||= L.circleMarker(p, { radius: 8, color: "#fff", fillColor: "#1769e0", fillOpacity: 1 }).addTo(map);
+  dot.setLatLng(p).bindTooltip(label);
+}
+function onPosition(pos) {
+  me = L.latLng(pos.coords.latitude, pos.coords.longitude);
+  manual = null;
+  showMe(me, "You");
+  if (navigating) follow(pos.coords.accuracy);
+}
+function watchMe() {
+  if (watch !== null) return;
+  watch = navigator.geolocation.watchPosition(onPosition, () => {
+    navigator.geolocation.clearWatch(watch); watch = null;
+    say("Location is unavailable. Allow location access, or use Start from map center.");
+  }, { enableHighAccuracy: true, maximumAge: 2000 });
+}
+$("locate").onclick = () => { watchMe(); if (me) map.setView(me, 16); };
+$("from").onclick = () => {
+  if (navigating) return;
+  manual = map.getCenter(); showMe(manual, "Start"); 
+  dest ? plan() : say("Start point set. Now pick a destination.");
+};
+
+function choose(p, name) {
+  if (navigating) return;
+  dest = { p: L.latLng(p), name };
+  pin ||= L.marker(dest.p).addTo(map);
+  pin.setLatLng(dest.p).bindPopup(document.createTextNode(name)).openPopup();
+  map.setView(dest.p, Math.max(map.getZoom(), 15));
+  $("results").replaceChildren();
+  $("keep").hidden = false;
+  plan();
+}
+map.on("click", (e) => choose(e.latlng, "Pinned point"));
+function list(items) {
+  found.clearLayers();
+  $("results").replaceChildren(...items.slice(0, 25).map((it) => {
+    const b = document.createElement("button");
+    b.textContent = it.name;
+    b.onclick = () => choose(it.p, it.name);
+    L.circleMarker(it.p, { radius: 6, color: "#d9480f" }).bindTooltip(document.createTextNode(it.name)).on("click", (e) => { L.DomEvent.stop(e); b.onclick(); }).addTo(found);
+    return b;
+  }));
+  if (!items.length) say("Nothing found.");
+}
+async function search() {
+  const q = $("q").value.trim();
+  if (!q) return;
+  try {
+    const data = await json("https://nominatim.openstreetmap.org/search?format=json&limit=8&bounded=1&viewbox=110.00,-7.54,110.85,-8.22&q=" + encodeURIComponent(q));
+    list(data.map((d) => ({ name: d.display_name, p: [+d.lat, +d.lon] })));
+  } catch (e) { say(e.message); }
+}
+$("search").onclick = search;
+$("q").onkeydown = (e) => { if (e.key === "Enter") search(); };
+for (const [label, filter] of [["Food", '"amenity"~"restaurant|cafe|fast_food"'], ["Fuel", '"amenity"="fuel"'], ["ATM", '"amenity"="atm"'], ["Mosque", '"amenity"="place_of_worship"]["religion"="muslim"'], ["Hospital", '"amenity"="hospital"']]) {
+  const b = document.createElement("button");
+  b.textContent = label;
+  b.onclick = async () => {
+    const v = map.getBounds(), c = map.getCenter();
+    say("Looking for " + label + " in this view…");
+    try {
+      const query = `[out:json][timeout:20];nwr[${filter}](${v.getSouth()},${v.getWest()},${v.getNorth()},${v.getEast()});out center 200;`;
+      const data = await json("https://overpass-api.de/api/interpreter", { method: "POST", body: new URLSearchParams({ data: query }) });
+      const items = data.elements.map((e) => ({ name: e.tags?.name || label, p: [e.lat ?? e.center.lat, e.lon ?? e.center.lon] })).sort((a, b) => c.distanceTo(a.p) - c.distanceTo(b.p));
+      say(items.length + " found.");
+      list(items);
+    } catch (e) { say(e.message); }
+  };
+  $("cats").append(b);
+}
+
+const minutes = (s) => Math.max(1, Math.round(s / 60));
+const unit = (n) => n + (n === 1 ? " minute" : " minutes");
+async function plan() {
+  const start = manual || me;
+  if (!dest) return;
+  if (!start) { watchMe(); say("Waiting for your location. Then tap the destination again, or use Start from map center."); return; }
+  const id = ++routeId;
+  lastRoute = Date.now();
+  try {
+    const data = await json(`https://router.project-osrm.org/route/v1/driving/${start.lng},${start.lat};${dest.p.lng},${dest.p.lat}?overview=full&geometries=geojson&steps=true`);
+    if (id !== routeId) return;
+    const r = data.routes[0];
+    const points = r.geometry.coordinates.map(([x, y]) => L.latLng(y, x));
+    const along = [0];
+    for (let i = 1; i < points.length; i++) along.push(along[i - 1] + points[i - 1].distanceTo(points[i]));
+    const nearest = (p) => points.reduce((best, q, i) => p.distanceTo(q) < p.distanceTo(points[best]) ? i : best, 0);
+    const steps = r.legs[0].steps.map((s) => {
+      const m = s.maneuver;
+      const what = m.type === "arrive" ? "arrive at your destination" : m.type.includes("roundabout") || m.type === "rotary" ? "take the roundabout" : m.modifier === "uturn" ? "make a U-turn" : m.modifier === "straight" ? "continue straight" : "turn " + (m.modifier || "ahead");
+      return { at: along[nearest(L.latLng(m.location[1], m.location[0]))], text: what + (s.name ? " on " + s.name : "") };
+    }).slice(1);
+    route = { points, along, steps, duration: r.duration, length: along.at(-1) || 1 };
+    spokenStep = -1;
+    line?.remove();
+    line = L.polyline(points, { color: "#1769e0", weight: 6 }).addTo(map);
+    if (!navigating) { map.fitBounds(line.getBounds(), { padding: [30, 30] }); say(`${(r.distance / 1000).toFixed(1)} km, about ${unit(minutes(r.duration))} by car.`); }
+    $("go").hidden = navigating;
+  } catch (e) { say(e.message || "No route found."); }
+}
+const remaining = (done) => route.duration * Math.max(0, route.length - done) / route.length;
+const arrival = (done) => `You will arrive at your destination in ${unit(minutes(remaining(done)))}.`;
+function progress() {
+  let best = 0, gap = Infinity;
+  const k = Math.cos(me.lat * Math.PI / 180);
+  for (let i = 1; i < route.points.length; i++) {
+    const a = route.points[i - 1], b = route.points[i];
+    const dx = (b.lng - a.lng) * k, dy = b.lat - a.lat;
+    const t = Math.max(0, Math.min(1, ((me.lng - a.lng) * k * dx + (me.lat - a.lat) * dy) / (dx * dx + dy * dy || 1)));
+    const d = me.distanceTo([a.lat + t * dy, a.lng + t * (b.lng - a.lng)]);
+    if (d < gap) { gap = d; best = route.along[i - 1] + t * (route.along[i] - route.along[i - 1]); }
+  }
+  return { done: best, gap };
+}
+function follow(accuracy) {
+  map.setView(me, Math.max(map.getZoom(), 16));
+  if (me.distanceTo(dest.p) < 40) { speak("You have arrived at your destination."); end(); return; }
+  if (!route) return;
+  const { done, gap } = progress();
+  offCount = gap > 70 && accuracy < 60 ? offCount + 1 : 0;
+  if (offCount >= 3 && Date.now() - lastRoute > 15000) { offCount = 0; speak("Finding a new route."); plan(); return; }
+  const i = route.steps.findIndex((s) => s.at > done + 10);
+  if (i >= 0) {
+    const step = route.steps[i], far = Math.round((step.at - done) / 10) * 10;
+    if (far <= 200 && i !== spokenStep) { spokenStep = i; speak(`In ${far} meters, ${step.text}.`); }
+    else say(`${far} m: ${step.text} · ${unit(minutes(remaining(done)))} left`);
+  }
+}
+setInterval(() => {
+  if (navigating && route && me && Date.now() - lastSaid >= 7 * 60000) { lastSaid = Date.now(); speak(arrival(progress().done)); }
+}, 1000);
+async function keepAwake() {
+  try { wake = await navigator.wakeLock?.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => { if (navigating && !document.hidden) keepAwake(); });
+$("go").onclick = async () => {
+  if (!me) { watchMe(); say("Navigation needs your GPS location. Allow access, then press Start again."); return; }
+  navigating = true; lastSaid = Date.now();
+  $("go").hidden = true; $("stop").hidden = false; $("top").hidden = true;
+  map.invalidateSize(); keepAwake();
+  speak("Starting navigation.");
+  manual = null;
+  await plan();
+  if (navigating && route) speak(arrival(progress().done));
+};
+function end() {
+  navigating = false;
+  wake?.release(); wake = null;
+  $("stop").hidden = true; $("top").hidden = false; $("go").hidden = false;
+  map.invalidateSize();
+}
+$("stop").onclick = () => { speechSynthesis.cancel(); end(); say("Navigation stopped."); };
+
+const load = () => { try { return JSON.parse(localStorage.getItem("petadiy")) || []; } catch { return []; } };
+$("keep").onclick = () => {
+  const name = prompt("Name this place", dest.name.split(",")[0]);
+  if (!name) return;
+  try { localStorage.setItem("petadiy", JSON.stringify([...load(), { name, p: [dest.p.lat, dest.p.lng] }])); say("Saved."); }
+  catch { say("This browser could not save the place."); }
+};
+$("saved").onclick = () => { if (!navigating) list(load()); };
+</script>
+</body>
+</html>
